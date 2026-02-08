@@ -1,6 +1,6 @@
 """
 CSV Exporter for Backlink Opportunity Finder
-Exports search results to CSV format.
+Exports search results with Opportunity detection fields.
 """
 
 import os
@@ -52,17 +52,22 @@ def export_to_csv(
         ensure_export_dir()
         export_path = EXPORT_DIR / filename
     
-    # Define CSV columns
+    # Define CSV columns (new structure with Opportunity)
     fieldnames = [
         "URL",
-        "Title", 
-        "Type",
+        "FinalURL",
+        "Domain",
+        "Title",
+        "Snippet",
         "Engine",
         "Category",
         "Country",
+        "Opportunity",
         "HasSignup",
         "HasSubmission",
         "HasWriteForUs",
+        "HTTPStatus",
+        "Notes",
         "Verified",
     ]
     
@@ -74,14 +79,19 @@ def export_to_csv(
             for result in results:
                 row = {
                     "URL": result.get("url", ""),
+                    "FinalURL": result.get("final_url", result.get("url", "")),
+                    "Domain": result.get("domain", ""),
                     "Title": result.get("title", ""),
-                    "Type": result.get("type_label", "Unknown"),
+                    "Snippet": result.get("snippet", ""),
                     "Engine": result.get("engine", ""),
                     "Category": result.get("category", ""),
                     "Country": result.get("country", ""),
+                    "Opportunity": result.get("opportunity", "Unknown"),
                     "HasSignup": "Yes" if result.get("has_signup") else "No",
                     "HasSubmission": "Yes" if result.get("has_submission") else "No",
                     "HasWriteForUs": "Yes" if result.get("has_write_for_us") else "No",
+                    "HTTPStatus": result.get("http_status", ""),
+                    "Notes": result.get("notes", ""),
                     "Verified": "Yes" if result.get("verified") else "No",
                 }
                 writer.writerow(row)
@@ -111,7 +121,7 @@ def import_urls_from_file(filepath: str) -> List[str]:
                 line = line.strip()
                 if line and line.startswith(("http://", "https://")):
                     urls.append(line)
-                elif line and "." in line:
+                elif line and "." in line and not line.startswith("#"):
                     urls.append(f"https://{line}")
         
         logger.info(f"Imported {len(urls)} URLs from {filepath}")

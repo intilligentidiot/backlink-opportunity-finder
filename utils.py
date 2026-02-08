@@ -5,11 +5,71 @@ Optimized URL handling and domain filtering.
 
 import re
 import logging
-from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
-from typing import List, Dict, Any
+from urllib.parse import urlparse, urlunparse, parse_qs, urlencode, unquote
+from typing import List, Dict, Any, Optional
 from collections import defaultdict
 
 logger = logging.getLogger(__name__)
+
+
+def decode_bing_url(url: str) -> Optional[str]:
+    """
+    Decode Bing redirect URLs to extract the actual destination URL.
+    Bing uses URLs like: https://www.bing.com/ck/a?...&u=a1<base64>&...
+    Or: https://www.bing.com/aclick?...&ru=<encoded_url>&...
+    """
+    if not url:
+        return None
+    
+    url_lower = url.lower()
+    
+    # Check if it's a Bing redirect URL
+    if not any(x in url_lower for x in ['bing.com/ck/', 'bing.com/aclick', 'r.bing.com']):
+        return url  # Not a Bing redirect, return as-is
+    
+    try:
+        parsed = urlparse(url)
+        params = parse_qs(parsed.query)
+        
+        # Try 'ru' parameter first (URL encoded)
+        if 'ru' in params:
+            decoded = unquote(params['ru'][0])
+            if decoded.startswith('http'):
+                return decoded
+        
+        # Try 'u' parameter (base64-like encoding: a1<base64>)
+        if 'u' in params:
+            u_value = params['u'][0]
+            if u_value.startswith('a1'):
+                import base64
+                try:
+                    encoded = u_value[2:]  # Remove 'a1' prefix
+                    # Add padding if needed
+                    padding = 4 - len(encoded) % 4
+                    if padding != 4:
+                        encoded += '=' * padding
+                    decoded = base64.urlsafe_b64decode(encoded).decode('utf-8')
+                    if decoded.startswith('http'):
+                        return decoded
+                except Exception:
+                    pass
+        
+        # Could not decode, return None to skip this URL
+        return None
+    except Exception as e:
+        logger.debug(f"Error decoding Bing URL: {e}")
+        return None
+
+
+def ensure_scheme(url: str) -> str:
+    """Ensure URL has a scheme (https:// by default)."""
+    if not url:
+        return ""
+    url = url.strip()
+    if not url.startswith(('http://', 'https://')):
+        if '.' in url and not url.startswith('/'):
+            return 'https://' + url
+    return url
 
 # Blocked domains (Chinese, Russian, search engines, social media main pages)
 BLOCKED_DOMAINS = {

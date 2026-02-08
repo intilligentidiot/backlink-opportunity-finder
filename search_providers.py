@@ -1,323 +1,430 @@
 """
 Search Providers for Backlink Opportunity Finder
-Uses FREE search methods with automatic fallbacks.
+Robust search with proper delays, backoff, and URL decoding.
 """
 
 import re
 import time
 import random
 import logging
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from urllib.parse import quote_plus, unquote
 
 import requests
 from bs4 import BeautifulSoup
 
-from utils import is_blocked_domain
+from utils import decode_bing_url, is_blocked_domain, normalize_url
 
 logger = logging.getLogger(__name__)
 
 # Configuration
 REQUEST_TIMEOUT = 15
-MIN_DELAY = 2
-MAX_DELAY = 5
+MIN_DELAY = 4
+MAX_DELAY = 10
 
+# User agents (rotate)
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
 ]
 
-# SearXNG instances - updated list
-SEARXNG_INSTANCES = [
-    "https://search.brave.com",  # Brave Search (primary)
-    "https://lite.duckduckgo.com",
+BLOCK_INDICATORS = [
+    "captcha", "unusual traffic", "blocked", "too many requests", 
+    "rate limit", "access denied", "verify you are human", "robot",
+    "automated", "suspicious activity"
 ]
 
-BLOCK_KEYWORDS = ["captcha", "unusual traffic", "verify"]
+
+def get_random_delay() -> float:
+    """Get random delay between requests."""
+    return random.uniform(MIN_DELAY, MAX_DELAY)
 
 
-def get_random_headers() -> Dict[str, str]:
-    return {
-        "User-Agent": random.choice(USER_AGENTS),
-        "Accept": "text/html,application/xhtml+xml",
-        "Accept-Language": "en-US,en;q=0.9",
+def apply_delay():
+    """Apply random delay between requests."""
+    delay = get_random_delay()
+    logger.debug(f"Waiting {delay:.1f}s...")
+    time.sleep(delay)
+
+
+def create_session(engine: str) -> requests.Session:
+    """Create session with realistic headers."""
+    session = requests.Session()
+    
+    referer_map = {
+        "duckduckgo": "https://duckduckgo.com/",
+        "bing": "https://www.bing.com/",
+        "brave": "https://search.brave.com/",
     }
+    
+    session.headers.update({
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": referer_map.get(engine.lower(), "https://www.google.com/"),
+        "DNT": "1",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+    })
+    
+    return session
 
 
-def is_response_blocked(html: str, status_code: int) -> bool:
+def is_blocked_response(html: str, status_code: int) -> Tuple[bool, str]:
+    """Check if response indicates blocking/captcha."""
+    if status_code in (403, 429, 503):
+        return True, f"HTTP {status_code}"
     if status_code >= 400:
-        return True
+        return True, f"HTTP {status_code}"
+    
     html_lower = html.lower()
-    return any(kw in html_lower for kw in BLOCK_KEYWORDS)
-
-
-def filter_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Filter out blocked domains."""
-    return [r for r in results if r.get("url") and not is_blocked_domain(r["url"])]
-
-
-def search_brave(query: str, max_results: int = 30) -> Tuple[List[Dict[str, Any]], bool, str]:
-    """Search using Brave Search (free, no API key needed)."""
-    results = []
-    seen_urls = set()
+    for indicator in BLOCK_INDICATORS:
+        if indicator in html_lower:
+            return True, f"Blocked: {indicator}"
     
-    try:
-        response = requests.get(
-            f"https://search.brave.com/search?q={quote_plus(query)}",
-            headers=get_random_headers(),
-            timeout=REQUEST_TIMEOUT,
-        )
-        
-        if is_response_blocked(response.text, response.status_code):
-            return [], True, "Blocked"
-        
-        soup = BeautifulSoup(response.text, "html.parser")
-        
-        # Brave uses specific CSS classes
-        for item in soup.select("div.snippet"):
-            link = item.select_one("a.heading-url, a[href]")
-            if not link:
-                continue
-                
-            url = link.get("href", "")
-            if not url.startswith("http") or url in seen_urls:
-                continue
-            
-            seen_urls.add(url)
-            title = item.select_one("span.title, div.title")
-            
-            results.append({
-                "url": url,
-                "title": title.get_text(strip=True) if title else "",
-                "snippet": "",
-                "engine": "Brave",
-            })
-        
-        results = filter_results(results)[:max_results]
-        logger.info(f"[Brave] Found {len(results)} results")
-        return results, False, ""
-        
-    except Exception as e:
-        logger.error(f"[Brave] Error: {e}")
-        return [], True, str(e)
+    return False, ""
 
 
-def search_duckduckgo_lite(query: str, max_results: int = 30) -> Tuple[List[Dict[str, Any]], bool, str]:
-    """Search DuckDuckGo Lite (lighter HTML version)."""
-    results = []
-    seen_urls = set()
+def extract_clean_url(href: str, engine: str) -> Optional[str]:
+    """Extract and clean URL from search result link."""
+    if not href:
+        return None
     
-    try:
-        # DDG Lite requires POST
-        response = requests.post(
-            "https://lite.duckduckgo.com/lite/",
-            data={"q": query},
-            headers=get_random_headers(),
-            timeout=REQUEST_TIMEOUT,
-        )
-        
-        if is_response_blocked(response.text, response.status_code):
-            return [], True, "Blocked"
-        
-        soup = BeautifulSoup(response.text, "html.parser")
-        
-        # DDG Lite format: table rows with links
-        for row in soup.select("table tr"):
-            link = row.select_one("a.result-link")
-            if not link:
-                continue
-            
-            url = link.get("href", "")
-            if not url.startswith("http") or url in seen_urls:
-                continue
-            
-            seen_urls.add(url)
-            results.append({
-                "url": url,
-                "title": link.get_text(strip=True),
-                "snippet": "",
-                "engine": "DuckDuckGo",
-            })
-        
-        results = filter_results(results)[:max_results]
-        logger.info(f"[DDG Lite] Found {len(results)} results")
-        return results, False, ""
-        
-    except Exception as e:
-        logger.error(f"[DDG Lite] Error: {e}")
-        return [], True, str(e)
+    # Handle Bing redirect URLs
+    if engine.lower() == "bing":
+        decoded = decode_bing_url(href)
+        if not decoded:
+            return None
+        href = decoded
+    
+    # Handle DuckDuckGo redirect URLs
+    if "uddg=" in href:
+        match = re.search(r'uddg=([^&]+)', href)
+        if match:
+            href = unquote(match.group(1))
+    
+    # Must start with http
+    if not href.startswith("http"):
+        return None
+    
+    # Skip search engine pages
+    skip_domains = ["bing.com", "duckduckgo.com", "google.com", "microsoft.com", "brave.com"]
+    for domain in skip_domains:
+        if domain in href.lower():
+            return None
+    
+    # Skip blocked domains
+    if is_blocked_domain(href):
+        return None
+    
+    return normalize_url(href)
 
 
-def search_duckduckgo(query: str, max_results: int = 30) -> Tuple[List[Dict[str, Any]], bool, str]:
+# =============================================================================
+# DuckDuckGo Search
+# =============================================================================
+
+def search_duckduckgo(query: str, max_results: int = 40) -> Tuple[List[Dict[str, Any]], bool, str]:
     """Search DuckDuckGo HTML version."""
     results = []
-    seen_urls = set()
     
     try:
-        response = requests.get(
-            f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
-            headers=get_random_headers(),
-            timeout=REQUEST_TIMEOUT,
-        )
+        session = create_session("duckduckgo")
+        encoded_query = quote_plus(query)
+        url = f"https://html.duckduckgo.com/html/?q={encoded_query}"
         
-        if is_response_blocked(response.text, response.status_code):
-            # Try lite version
-            return search_duckduckgo_lite(query, max_results)
+        logger.info(f"[DDG] Searching: {query[:50]}...")
+        response = session.get(url, timeout=REQUEST_TIMEOUT)
+        
+        blocked, reason = is_blocked_response(response.text, response.status_code)
+        if blocked:
+            logger.warning(f"[DDG] Blocked: {reason}")
+            return [], True, reason
         
         soup = BeautifulSoup(response.text, "html.parser")
         
-        # Find all links with uddg parameter
-        for link in soup.find_all("a", href=True):
-            href = link.get("href", "")
-            
-            if "uddg=" not in href:
-                continue
-                
-            match = re.search(r'uddg=([^&]+)', href)
-            if not match:
-                continue
-                
-            url = unquote(match.group(1))
-            if not url.startswith("http") or url in seen_urls:
-                continue
-            
-            seen_urls.add(url)
-            title = link.get_text(strip=True)
-            
-            # Skip navigation links
-            if len(title) < 5 or title.lower() in ["next", "previous", "more"]:
-                continue
-            
-            results.append({
-                "url": url,
-                "title": title,
-                "snippet": "",
-                "engine": "DuckDuckGo",
-            })
+        # Try multiple selectors
+        links = soup.find_all("a", class_="result__a")
+        if not links:
+            links = soup.select("a[href*='uddg=']")
+        if not links:
+            links = soup.select(".result__title a")
         
-        results = filter_results(results)[:max_results]
-        logger.info(f"[DuckDuckGo] Found {len(results)} results")
+        for link in links[:max_results * 2]:  # Get more, filter later
+            href = link.get("href", "")
+            clean_url = extract_clean_url(href, "duckduckgo")
+            
+            if clean_url:
+                title = link.get_text(strip=True)
+                results.append({
+                    "url": clean_url,
+                    "title": title,
+                    "snippet": "",
+                    "engine": "DuckDuckGo",
+                })
+            
+            if len(results) >= max_results:
+                break
+        
+        logger.info(f"[DDG] Found {len(results)} results")
         return results, False, ""
         
+    except requests.exceptions.Timeout:
+        logger.warning("[DDG] Timeout")
+        return [], True, "Timeout"
     except Exception as e:
-        logger.error(f"[DuckDuckGo] Error: {e}")
+        logger.error(f"[DDG] Error: {e}")
         return [], True, str(e)
 
 
-def search_bing(query: str, max_results: int = 30) -> Tuple[List[Dict[str, Any]], bool, str]:
+# =============================================================================
+# Bing Search
+# =============================================================================
+
+def search_bing(query: str, max_results: int = 40) -> Tuple[List[Dict[str, Any]], bool, str]:
     """Search Bing HTML version."""
-    import base64
     results = []
-    seen_urls = set()
     
     try:
-        response = requests.get(
-            f"https://www.bing.com/search?q={quote_plus(query)}&count=50",
-            headers=get_random_headers(),
-            timeout=REQUEST_TIMEOUT,
-        )
+        session = create_session("bing")
+        encoded_query = quote_plus(query)
+        url = f"https://www.bing.com/search?q={encoded_query}&count=50"
         
-        if is_response_blocked(response.text, response.status_code):
-            return [], True, "Blocked"
+        logger.info(f"[Bing] Searching: {query[:50]}...")
+        response = session.get(url, timeout=REQUEST_TIMEOUT)
+        
+        blocked, reason = is_blocked_response(response.text, response.status_code)
+        if blocked:
+            logger.warning(f"[Bing] Blocked: {reason}")
+            return [], True, reason
         
         soup = BeautifulSoup(response.text, "html.parser")
         
-        # Try multiple selectors for Bing's changing layout
-        selectors = ["li.b_algo h2 a", "div.b_algo h2 a", "h2 a[href*='http']"]
+        # Primary selector: result items
+        result_items = soup.select("li.b_algo")
         
-        for selector in selectors:
-            links = soup.select(selector)
-            if links:
-                break
-        else:
-            links = []
-        
-        for link in links:
-            url = link.get("href", "")
-            
-            # Handle Bing redirect URLs
-            if "/ck/a" in url or url.startswith("/ck/"):
-                match = re.search(r'[?&]u=a1([^&]+)', url)
-                if match:
-                    try:
-                        encoded = match.group(1)
-                        padding = 4 - len(encoded) % 4
-                        if padding != 4:
-                            encoded += '=' * padding
-                        url = base64.urlsafe_b64decode(encoded).decode('utf-8')
-                    except:
-                        continue
-            
-            if not url.startswith("http") or url in seen_urls:
+        for item in result_items[:max_results * 2]:
+            try:
+                # Get link from h2 > a
+                link_elem = item.select_one("h2 a")
+                if not link_elem:
+                    continue
+                
+                href = link_elem.get("href", "")
+                clean_url = extract_clean_url(href, "bing")
+                
+                if not clean_url:
+                    continue
+                
+                title = link_elem.get_text(strip=True)
+                
+                # Get snippet
+                snippet = ""
+                snippet_elem = item.select_one("p") or item.select_one(".b_caption p")
+                if snippet_elem:
+                    snippet = snippet_elem.get_text(strip=True)
+                
+                results.append({
+                    "url": clean_url,
+                    "title": title,
+                    "snippet": snippet,
+                    "engine": "Bing",
+                })
+                
+                if len(results) >= max_results:
+                    break
+                    
+            except Exception:
                 continue
-            if "bing.com" in url or "microsoft.com" in url:
-                continue
-            
-            seen_urls.add(url)
-            results.append({
-                "url": url,
-                "title": link.get_text(strip=True),
-                "snippet": "",
-                "engine": "Bing",
-            })
         
-        results = filter_results(results)[:max_results]
         logger.info(f"[Bing] Found {len(results)} results")
         return results, False, ""
         
+    except requests.exceptions.Timeout:
+        logger.warning("[Bing] Timeout")
+        return [], True, "Timeout"
     except Exception as e:
         logger.error(f"[Bing] Error: {e}")
         return [], True, str(e)
 
 
-def apply_delay():
-    time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
+# =============================================================================
+# Brave Search (Fallback)
+# =============================================================================
 
+def search_brave(query: str, max_results: int = 40) -> Tuple[List[Dict[str, Any]], bool, str]:
+    """Search Brave HTML version (fallback engine)."""
+    results = []
+    
+    try:
+        session = create_session("brave")
+        encoded_query = quote_plus(query)
+        url = f"https://search.brave.com/search?q={encoded_query}"
+        
+        logger.info(f"[Brave] Searching: {query[:50]}...")
+        response = session.get(url, timeout=REQUEST_TIMEOUT)
+        
+        blocked, reason = is_blocked_response(response.text, response.status_code)
+        if blocked:
+            logger.warning(f"[Brave] Blocked: {reason}")
+            return [], True, reason
+        
+        soup = BeautifulSoup(response.text, "html.parser")
+        
+        # Brave result selectors
+        result_items = soup.select("div.snippet")
+        if not result_items:
+            result_items = soup.select("div[data-type='web']")
+        
+        for item in result_items[:max_results * 2]:
+            try:
+                link_elem = item.select_one("a.result-header") or item.select_one("a[href^='http']")
+                if not link_elem:
+                    continue
+                
+                href = link_elem.get("href", "")
+                clean_url = extract_clean_url(href, "brave")
+                
+                if not clean_url:
+                    continue
+                
+                title_elem = item.select_one(".title") or link_elem
+                title = title_elem.get_text(strip=True) if title_elem else ""
+                
+                snippet = ""
+                snippet_elem = item.select_one(".snippet-description") or item.select_one("p")
+                if snippet_elem:
+                    snippet = snippet_elem.get_text(strip=True)
+                
+                results.append({
+                    "url": clean_url,
+                    "title": title,
+                    "snippet": snippet,
+                    "engine": "Brave",
+                })
+                
+                if len(results) >= max_results:
+                    break
+                    
+            except Exception:
+                continue
+        
+        logger.info(f"[Brave] Found {len(results)} results")
+        return results, False, ""
+        
+    except requests.exceptions.Timeout:
+        logger.warning("[Brave] Timeout")
+        return [], True, "Timeout"
+    except Exception as e:
+        logger.error(f"[Brave] Error: {e}")
+        return [], True, str(e)
+
+
+# =============================================================================
+# Search Engine Manager
+# =============================================================================
 
 class SearchEngine:
-    """Search engine manager with fallback support."""
+    """Search engine manager with automatic fallback and backoff."""
     
     def __init__(self):
         self.blocked_engines = set()
+        self.blocked_queries = {}  # {(engine, query): timestamp}
         self.total_results = 0
+        self.request_count = 0
+    
+    def is_engine_blocked(self, engine: str) -> bool:
+        return engine.lower() in self.blocked_engines
+    
+    def mark_engine_blocked(self, engine: str):
+        self.blocked_engines.add(engine.lower())
+        logger.warning(f"Engine {engine} marked as blocked for this session")
     
     def reset_blocked_engines(self):
         self.blocked_engines.clear()
+        self.blocked_queries.clear()
         self.total_results = 0
+        self.request_count = 0
     
-    def search(self, query: str, engine: str, max_results: int = 30, apply_delay_before: bool = True) -> Tuple[List[Dict[str, Any]], bool, str]:
+    def is_query_blocked(self, query: str, engine: str) -> bool:
+        """Check if this specific query failed recently."""
+        key = (engine.lower(), query)
+        return key in self.blocked_queries
+    
+    def mark_query_blocked(self, query: str, engine: str):
+        """Mark a query as blocked for an engine."""
+        key = (engine.lower(), query)
+        self.blocked_queries[key] = time.time()
+    
+    def search(self, query: str, engine: str, max_results: int = 40) -> Tuple[List[Dict[str, Any]], bool, str]:
+        """Execute search with proper delays and fallback."""
         engine_lower = engine.lower()
         
-        if engine_lower in self.blocked_engines:
-            return [], True, f"{engine} is blocked"
+        # Check if blocked
+        if self.is_engine_blocked(engine):
+            return [], True, "Engine blocked"
         
-        if apply_delay_before:
+        if self.is_query_blocked(query, engine):
+            return [], True, "Query blocked"
+        
+        # Apply delay between requests
+        if self.request_count > 0:
             apply_delay()
         
-        # Primary search
+        self.request_count += 1
+        
+        # Execute search
         if engine_lower == "duckduckgo":
             results, blocked, error = search_duckduckgo(query, max_results)
         elif engine_lower == "bing":
             results, blocked, error = search_bing(query, max_results)
+        elif engine_lower == "brave":
+            results, blocked, error = search_brave(query, max_results)
         else:
             return [], True, f"Unknown engine: {engine}"
         
-        # Fallback to Brave if primary fails
-        if blocked or len(results) == 0:
-            logger.info(f"[{engine}] Falling back to Brave...")
-            results, blocked, error = search_brave(query, max_results)
-            if results:
-                for r in results:
-                    r["engine"] = engine
-        
+        # Handle blocking
         if blocked:
-            self.blocked_engines.add(engine_lower)
-        else:
-            self.total_results += len(results)
+            self.mark_query_blocked(query, engine)
+            # If blocked multiple times, mark engine as blocked
+            blocked_count = sum(1 for k in self.blocked_queries if k[0] == engine_lower)
+            if blocked_count >= 3:
+                self.mark_engine_blocked(engine)
+            return [], True, error
         
-        return results, blocked, error
-
-
-# Global instance
-search_engine = SearchEngine()
+        self.total_results += len(results)
+        return results, False, ""
+    
+    def search_with_fallback(self, query: str, engines: List[str], max_results: int = 40) -> Tuple[List[Dict[str, Any]], str]:
+        """Search with automatic fallback to other engines."""
+        all_results = []
+        used_engine = ""
+        
+        # Add Brave as fallback if not in list
+        fallback_engines = list(engines)
+        if "brave" not in [e.lower() for e in fallback_engines]:
+            fallback_engines.append("brave")
+        
+        for engine in fallback_engines:
+            if self.is_engine_blocked(engine):
+                continue
+            
+            results, blocked, error = self.search(query, engine, max_results)
+            
+            if results:
+                all_results.extend(results)
+                used_engine = engine
+                if len(all_results) >= max_results:
+                    break
+            
+            if blocked and engine != fallback_engines[-1]:
+                logger.info(f"[{engine}] blocked, trying fallback...")
+        
+        return all_results[:max_results], used_engine

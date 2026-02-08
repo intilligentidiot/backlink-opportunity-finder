@@ -208,26 +208,26 @@ class BacklinkFinderApp(ctk.CTk):
         table_frame.grid_rowconfigure(0, weight=1)
         
         # Create Treeview with scrollbars
-        columns = ("URL", "Title", "Type", "Country", "Signup", "Submit", "WriteForUs")
+        columns = ("URL", "Title", "Opportunity", "Country", "Signup", "Submit", "WriteForUs")
         
         self.tree = tk.ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         
         # Configure columns
         self.tree.heading("URL", text="URL", command=lambda: self._sort_column("URL"))
         self.tree.heading("Title", text="Title", command=lambda: self._sort_column("Title"))
-        self.tree.heading("Type", text="Type", command=lambda: self._sort_column("Type"))
+        self.tree.heading("Opportunity", text="Opportunity", command=lambda: self._sort_column("Opportunity"))
         self.tree.heading("Country", text="Country", command=lambda: self._sort_column("Country"))
         self.tree.heading("Signup", text="Signup", command=lambda: self._sort_column("Signup"))
         self.tree.heading("Submit", text="Submit", command=lambda: self._sort_column("Submit"))
         self.tree.heading("WriteForUs", text="WriteForUs", command=lambda: self._sort_column("WriteForUs"))
         
-        self.tree.column("URL", width=300, minwidth=150)
-        self.tree.column("Title", width=150, minwidth=80)
-        self.tree.column("Type", width=120, minwidth=80)
-        self.tree.column("Country", width=80, minwidth=60)
-        self.tree.column("Signup", width=60, minwidth=45)
-        self.tree.column("Submit", width=60, minwidth=45)
-        self.tree.column("WriteForUs", width=70, minwidth=55)
+        self.tree.column("URL", width=280, minwidth=150)
+        self.tree.column("Title", width=130, minwidth=80)
+        self.tree.column("Opportunity", width=180, minwidth=120)
+        self.tree.column("Country", width=70, minwidth=50)
+        self.tree.column("Signup", width=55, minwidth=40)
+        self.tree.column("Submit", width=55, minwidth=40)
+        self.tree.column("WriteForUs", width=65, minwidth=50)
         
         # Scrollbars
         y_scroll = ctk.CTkScrollbar(table_frame, command=self.tree.yview)
@@ -351,15 +351,15 @@ class BacklinkFinderApp(ctk.CTk):
     
     def _add_result_to_tree(self, result: Dict[str, Any]):
         """Add a result to the treeview."""
-        url = result.get("url", "")[:70]
-        title = result.get("title", "")[:40]
-        type_label = result.get("type_label", "Unknown")
+        url = result.get("url", "")[:65]
+        title = result.get("title", "")[:35]
+        opportunity = result.get("opportunity", "Unknown")[:25]
         country = result.get("country", "Unknown")
         signup = "✓" if result.get("has_signup") else ""
         submit = "✓" if result.get("has_submission") else ""
         write = "✓" if result.get("has_write_for_us") else ""
         
-        self.tree.insert("", "end", values=(url, title, type_label, country, signup, submit, write))
+        self.tree.insert("", "end", values=(url, title, opportunity, country, signup, submit, write))
     
     def _clear_results(self):
         """Clear all results."""
